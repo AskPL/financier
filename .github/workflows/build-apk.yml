@@ -1,119 +1,129 @@
 name: Сборка Android APK (Финансист 3.7.1 Stability)
-​on:
-workflow_dispatch:
-push:
-branches: [ main, master ]
-​permissions:
-contents: write
-​jobs:
-build-apk:
-runs-on: ubuntu-latest
-steps:
-- name: Скачивание кода
-uses: actions/checkout@v4
-​- name: Настройка Node.js 20
-uses: actions/setup-node@v4
-with:
-node-version: 20
-​- name: Автотесты финансового ядра (core.js)
-run: node --test core.test.mjs
-​- name: Настройка Java 21 для Android SDK
-uses: actions/setup-java@v4
-with:
-distribution: "temurin"
-java-version: 21
-​- name: Установка Capacitor, иконок и разрешения VIBRATE
-env:
-GITHUB_RUN_NUMBER: {{ github.run_number }}
-run: |
-npm install
-node prepare-www.mjs
-npx cap add android
-npx cap sync android
-rm -rf android/app/src/main/res/mipmap-anydpi-v26
-for dpi in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
-dir="android/app/src/main/res/mipmap-{dpi}"
-if [ -d "$dir" ]; then
-cp icon-512.png "$dir/ic_launcher.png"
-cp icon-512.png "$dir/ic_launcher_round.png"
-cp icon-512.png "$dir/ic_launcher_foreground.png"
-fi
-done
-node -e '
-const fs = require("fs");
-const mp = "android/app/src/main/AndroidManifest.xml";
-if (fs.existsSync(mp)) {
-let m = fs.readFileSync(mp, "utf8");
-if (!m.includes("android.permission.VIBRATE")) {
-m = m.replace("<application", "<uses-permission android:name="android.permission.VIBRATE" />\n    <application");
-fs.writeFileSync(mp, m);
-}
-}
-const gp = "android/app/build.gradle";
-if (fs.existsSync(gp)) {
-let g = fs.readFileSync(gp, "utf8");
-const runNum = Number(process.env.GITHUB_RUN_NUMBER || 1);
-g = g.replace(/versionCode\s+\d+/, "versionCode " + (3710 + runNum));
-g = g.replace(/versionName\s+"[^"]*"/, versionName "3.7.1-b${runNum}");
-fs.writeFileSync(gp, g);
-}
-'
-​- name: Компиляция APK (Release через GitHub Secrets или Debug-фоллбек)
-env:
-KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
-KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
-KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
-run: |
-chmod +x android/gradlew
-if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
-echo "Найден постоянный ключ в GitHub Secrets — собираем подписанный Release APK..."
-echo "$KEYSTORE_B64" | base64 -d > android/app/release.keystore
-node -e '
-const fs = require("fs");
-const gp = "android/app/build.gradle";
-const g = fs.readFileSync(gp, "utf8");
-const lines = [
-"",
-"android {",
-"    signingConfigs {",
-"        release {",
-"            storeFile file("release.keystore")",
-"            storePassword System.getenv("KEYSTORE_PASS")",
-"            keyAlias System.getenv("KEY_ALIAS")",
-"            keyPassword System.getenv("KEY_PASS")",
-"        }",
-"    }",
-"    buildTypes {",
-"        release {",
-"            signingConfig signingConfigs.release",
-"            minifyEnabled false",
-"        }",
-"    }",
-"}",
-""
-];
-fs.writeFileSync(gp, g + lines.join("\n"));
-'
-(cd android && ./gradlew assembleRelease -x lint -x lintVitalRelease)
-cp android/app/build/outputs/apk/release/app-release.apk Financier-release.apk
-else
-echo "GitHub Secrets (ANDROID_KEYSTORE_B64) ещё не настроены — собираем временный APK через assembleDebug."
-(cd android && ./gradlew assembleDebug)
-cp android/app/build/outputs/apk/debug/app-debug.apk Financier-release.apk
-fi
-​- name: Выгрузка APK в Artifacts
-uses: actions/upload-artifact@v4
-with:
-name: Financier-3.7.1-Stability-APK
-path: Financier-release.apk
-​- name: Публикация в GitHub Releases
-uses: softprops/action-gh-release@v2
-with:
-tag_name: v3.7.1-b${{ github.run_number }}
-name: "Финансист v3.7.1-b${{ github.run_number }} Stability"
-body: "Финансист 3.7.1 Stability (Dark Glass): мягкая защита базы, 7-слотовый барабан с вибрацией, поэтапный ремонт и автотесты ядра."
-draft: false
-prerelease: false
-make_latest: true
-files: Financier-release.apk
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Скачивание кода
+        uses: actions/checkout@v4
+
+      - name: Настройка Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Автотесты финансового ядра (core.js)
+        run: node --test core.test.mjs
+
+      - name: Настройка Java 21 для Android SDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: 21
+
+      - name: Установка Capacitor, иконок и разрешения VIBRATE
+        env:
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          npm install
+          node prepare-www.mjs
+          npx cap add android
+          npx cap sync android
+          rm -rf android/app/src/main/res/mipmap-anydpi-v26
+          for dpi in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            dir="android/app/src/main/res/mipmap-${dpi}"
+            if [ -d "$dir" ]; then
+              cp icon-512.png "$dir/ic_launcher.png"
+              cp icon-512.png "$dir/ic_launcher_round.png"
+              cp icon-512.png "$dir/ic_launcher_foreground.png"
+            fi
+          done
+          node -e '
+            const fs = require("fs");
+            const mp = "android/app/src/main/AndroidManifest.xml";
+            if (fs.existsSync(mp)) {
+              let m = fs.readFileSync(mp, "utf8");
+              if (!m.includes("android.permission.VIBRATE")) {
+                m = m.replace("<application", "<uses-permission android:name=\"android.permission.VIBRATE\" />\n    <application");
+                fs.writeFileSync(mp, m);
+              }
+            }
+            const gp = "android/app/build.gradle";
+            if (fs.existsSync(gp)) {
+              let g = fs.readFileSync(gp, "utf8");
+              const runNum = Number(process.env.GITHUB_RUN_NUMBER || 1);
+              g = g.replace(/versionCode\s+\d+/, "versionCode " + (3710 + runNum));
+              g = g.replace(/versionName\s+"[^"]*"/, `versionName "3.7.1-b${runNum}"`);
+              fs.writeFileSync(gp, g);
+            }
+          '
+
+      - name: Компиляция APK (Release через GitHub Secrets или Debug-фоллбек)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          chmod +x android/gradlew
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "Найден постоянный ключ в GitHub Secrets — собираем подписанный Release APK..."
+            echo "$KEYSTORE_B64" | base64 -d > android/app/release.keystore
+            node -e '
+              const fs = require("fs");
+              const gp = "android/app/build.gradle";
+              const g = fs.readFileSync(gp, "utf8");
+              const lines = [
+                "",
+                "android {",
+                "    signingConfigs {",
+                "        release {",
+                "            storeFile file("release.keystore")",
+                "            storePassword System.getenv("KEYSTORE_PASS")",
+                "            keyAlias System.getenv("KEY_ALIAS")",
+                "            keyPassword System.getenv("KEY_PASS")",
+                "        }",
+                "    }",
+                "    buildTypes {",
+                "        release {",
+                "            signingConfig signingConfigs.release",
+                "            minifyEnabled false",
+                "        }",
+                "    }",
+                "}",
+                ""
+              ];
+              fs.writeFileSync(gp, g + lines.join("\n"));
+            '
+            (cd android && ./gradlew assembleRelease -x lint -x lintVitalRelease)
+            cp android/app/build/outputs/apk/release/app-release.apk Financier-release.apk
+          else
+            echo "GitHub Secrets (ANDROID_KEYSTORE_B64) ещё не настроены — собираем временный APK через assembleDebug."
+            (cd android && ./gradlew assembleDebug)
+            cp android/app/build/outputs/apk/debug/app-debug.apk Financier-release.apk
+          fi
+
+      - name: Выгрузка APK в Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Financier-3.7.1-Stability-APK
+          path: Financier-release.apk
+
+      - name: Публикация в GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v3.7.1-b${{ github.run_number }}
+          name: "Финансист v3.7.1-b${{ github.run_number }} Stability"
+          body: "Финансист 3.7.1 Stability (Dark Glass): мягкая защита базы, 7-слотовый барабан с вибрацией, поэтапный ремонт и автотесты ядра."
+          draft: false
+          prerelease: false
+          make_latest: true
+          files: Financier-release.apk
