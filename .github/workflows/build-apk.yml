@@ -52,7 +52,7 @@ jobs:
             if (fs.existsSync(mp)) {
               let m = fs.readFileSync(mp, "utf8");
               if (!m.includes("android.permission.VIBRATE")) {
-                m = m.replace("<application", "<uses-permission android:name=\"android.permission.VIBRATE\" />\n    <application");
+                m = m.replace("<application", `<uses-permission android:name="android.permission.VIBRATE" />\n    <application`);
                 fs.writeFileSync(mp, m);
               }
             }
@@ -86,10 +86,10 @@ jobs:
                 "android {",
                 "    signingConfigs {",
                 "        release {",
-                "            storeFile file("release.keystore")",
-                "            storePassword System.getenv("KEYSTORE_PASS")",
-                "            keyAlias System.getenv("KEY_ALIAS")",
-                "            keyPassword System.getenv("KEY_PASS")",
+                `            storeFile file("release.keystore")`,
+                `            storePassword System.getenv("KEYSTORE_PASS")`,
+                `            keyAlias System.getenv("KEY_ALIAS")`,
+                `            keyPassword System.getenv("KEY_PASS")`,
                 "        }",
                 "    }",
                 "    buildTypes {",
