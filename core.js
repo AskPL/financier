@@ -19,7 +19,7 @@ export const TYPES = {
   adjustment_out: 'Корректировка −'
 };
 
-export const uid = () => globalThis.crypto.randomUUID();
+export const uid = () => (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : (Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10)));
 
 export const today = () => {
   const d = new Date();
@@ -796,9 +796,10 @@ export function planFromExpense(s, tx) {
   return p;
 }
 
-export function validateTransaction(s, t, editingId) {
+export function validateTransaction(s, t, editingId, opts = {}) {
+  const allowFuture = Boolean(opts?.allowFuture);
   if (!Object.hasOwn(TYPES, t.type) || !Number.isSafeInteger(t.amount) || t.amount <= 0) throw Error('Сумма должна быть больше нуля');
-  if (!validDate(t.date) || t.date > today()) throw Error('Операция должна иметь дату не позже сегодняшней. Будущие платежи добавляются в план');
+  if (!validDate(t.date) || (!allowFuture && t.date > today())) throw Error('Операция должна иметь дату не позже сегодняшней. Будущие платежи добавляются в план');
   if (!s.accounts.some(a => a.id === t.accountId)) throw Error('Выберите счёт');
   if (t.type === 'transfer' && (!s.accounts.some(a => a.id === t.toAccountId) || t.toAccountId === t.accountId)) throw Error('Для перевода выберите два разных счёта');
   if (t.type === 'expense') {
@@ -811,7 +812,7 @@ export function validateTransaction(s, t, editingId) {
     if (!d) throw Error('Выбери человека или рассрочку');
     if (isInstallmentDebt(d)) {
       if (!['borrow', 'repay_out'].includes(t.type)) throw Error('Для рассрочки доступен только платёж погашения');
-      if (t.type === 'repay_out') {
+      if (t.type === 'repay_out' && !allowFuture) {
         const old = s.transactions.find(x => x.id === editingId);
         const remaining = debtRemaining(s, d.id) + (old?.debtId === d.id && old.type === 'repay_out' ? old.amount : 0);
         if (t.amount > remaining) throw Error('Сумма превышает остаток рассрочки');
@@ -826,7 +827,36 @@ export function validateState(s) {
   for (const key of ['accounts', 'categories', 'transactions', 'debts', 'goals', 'plans']) {
     if (!Array.isArray(s[key])) throw Error(`Отсутствует раздел ${key}`);
   }
-  for (const t of s.transactions) validateTransaction(s, t, t.id);
+  // Soft self-healing on load: never lock the whole database due to clock/timezone drift or deleted categories
+  const accIds = new Set(s.accounts.map(a => a.id));
+  const fallbackAccId = s.accounts[0]?.id || null;
+  const catIds = new Set(s.categories.map(c => c.id));
+  const fallbackExpCat = s.categories.find(c => c.id === 'other')?.id || s.categories.find(c => c.kind === 'expense')?.id || null;
+  const fallbackIncCat = s.incomeDefaults?.other || s.categories.find(c => c.kind === 'income')?.id || null;
+  const seenTxIds = new Set();
+  const cleanTxs = [];
+
+  for (const t of s.transactions) {
+    if (!t || !Object.hasOwn(TYPES, t.type) || !Number.isSafeInteger(t.amount) || t.amount <= 0) continue;
+    if (!t.id || seenTxIds.has(t.id)) t.id = uid();
+    seenTxIds.add(t.id);
+    if (!validDate(t.date)) t.date = today();
+    if (fallbackAccId && !accIds.has(t.accountId)) t.accountId = fallbackAccId;
+    if (t.type === 'expense') {
+      if (fallbackExpCat && !catIds.has(t.categoryId)) t.categoryId = fallbackExpCat;
+      if (!Object.hasOwn(IMPORTANCE, t.importance)) t.importance = 'unrated';
+      if (Array.isArray(t.items) && t.items.length) {
+        for (const it of t.items) {
+          if (fallbackExpCat && !catIds.has(it.categoryId)) it.categoryId = fallbackExpCat;
+          if (!Object.hasOwn(IMPORTANCE, it.importance)) it.importance = 'unrated';
+        }
+      }
+    } else if (t.type === 'income') {
+      if (fallbackIncCat && !catIds.has(t.categoryId)) t.categoryId = fallbackIncCat;
+    }
+    cleanTxs.push(t);
+  }
+  s.transactions = cleanTxs;
   return s;
 }
 
@@ -956,32 +986,50 @@ export function syncRepairWalletAccounting(s, dev, targetAccountId) {
     creditedIncome += diff;
   }
 
-  // 2. Final handover / archive accounting (remaining balance + parts cost)
+  // 2. Final handover / archive accounting (remaining balance, refunds & parts adjustments)
   if (dev.status === 'archived') {
+    const expCatId = (s.categories || []).find(c => c.id === 'other' || c.kind === 'expense')?.id || 'other';
     const alreadyPaidTotal = (Number(dev.prepaymentRecorded) || 0) + (Number(dev.finalPaidRecorded) || 0);
-    const dueRemaining = Math.max(0, tot.totalPrice - alreadyPaidTotal);
-    if (dueRemaining > 0) {
+    const deltaPay = tot.totalPrice - alreadyPaidTotal;
+    if (deltaPay > 0) {
       const incId = uid();
       s.transactions.push({
         id: incId,
         type: 'income',
-        amount: dueRemaining,
+        amount: deltaPay,
         date: today(),
         accountId: targetAccountId,
         categoryId: repCatId,
         note: `Выдача ремонта #${dev.orderNum || '—'}: ${dev.title}${alreadyPaidTotal > 0 ? ' (доплата остатка)' : ''}`,
         createdAt: Date.now() + 1
       });
-      dev.finalPaidRecorded = (Number(dev.finalPaidRecorded) || 0) + dueRemaining;
+      dev.finalPaidRecorded = (Number(dev.finalPaidRecorded) || 0) + deltaPay;
       dev.paidTransactionId = incId;
       dev.lastAccountId = targetAccountId;
-      creditedIncome += dueRemaining;
+      creditedIncome += deltaPay;
+    } else if (deltaPay < 0) {
+      const refundAmt = Math.abs(deltaPay);
+      s.transactions.push({
+        id: uid(),
+        type: 'expense',
+        amount: refundAmt,
+        date: today(),
+        accountId: targetAccountId,
+        categoryId: expCatId,
+        importance: 'essential',
+        deductFromCategoryId: repCatId,
+        note: `Возврат / корректировка ремонта #${dev.orderNum || '—'}: ${dev.title}`,
+        items: [],
+        createdAt: Date.now() + 1
+      });
+      dev.finalPaidRecorded = (Number(dev.finalPaidRecorded) || 0) - refundAmt;
+      dev.lastAccountId = targetAccountId;
+      creditedIncome -= refundAmt;
     }
 
     const prevPartsRec = Number(dev.partsCostRecorded) || 0;
-    if (tot.partsCost > prevPartsRec) {
-      const pDiff = tot.partsCost - prevPartsRec;
-      const expCatId = (s.categories || []).find(c => c.kind === 'expense')?.id || 'other';
+    const pDiff = tot.partsCost - prevPartsRec;
+    if (pDiff > 0) {
       s.transactions.push({
         id: uid(),
         type: 'expense',
@@ -997,6 +1045,20 @@ export function syncRepairWalletAccounting(s, dev, targetAccountId) {
       });
       dev.partsCostRecorded = tot.partsCost;
       debitedParts += pDiff;
+    } else if (pDiff < 0) {
+      const pRefund = Math.abs(pDiff);
+      s.transactions.push({
+        id: uid(),
+        type: 'income',
+        amount: pRefund,
+        date: today(),
+        accountId: targetAccountId,
+        categoryId: repCatId,
+        note: `Корректировка запчастей #${dev.orderNum || '—'} (${dev.title})`,
+        createdAt: Date.now() + 2
+      });
+      dev.partsCostRecorded = tot.partsCost;
+      debitedParts -= pRefund;
     }
   }
   return { creditedIncome, debitedParts };

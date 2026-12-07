@@ -63,30 +63,59 @@ const formatLunchClock = (ms) => {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 };
 
-const APP_VERSION = '3.6';
+const APP_VERSION = '3.7.1';
+const APP_BUILD_NUM = 0 /*__BUILD_NUM__*/;
 const GITHUB_REPO = 'AskPL/financier';
 const GITHUB_RELEASE_APK_URL = `https://github.com/${GITHUB_REPO}/releases/latest/download/Financier-release.apk`;
 
+function isValidPngDataUrl(val) {
+  return typeof val === 'string' && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(val.trim());
+}
+
+function parseVersionParts(verStr) {
+  const m = String(verStr || '').replace(/^v/i, '').match(/(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+.]b?(\d+))?/);
+  if (!m) return [0, 0, 0, 0];
+  return [Number(m[1] || 0), Number(m[2] || 0), Number(m[3] || 0), Number(m[4] || 0)];
+}
+
+function isRemoteVersionNewer(remoteVer) {
+  const r = parseVersionParts(remoteVer);
+  const l = parseVersionParts(APP_VERSION);
+  l[3] = APP_BUILD_NUM;
+  for (let i = 0; i < 3; i++) {
+    if (r[i] !== l[i]) return r[i] > l[i];
+  }
+  if (APP_BUILD_NUM > 0 && r[3] > 0) return r[3] > l[3];
+  return false;
+}
+
+let homeBalanceMode = 'free'; // 'free' | 'total'
 let lastDrumHapticMs = 0;
-function triggerDrumHaptic() {
-  if (state.courier?.drumVibrate === false) return;
+
+function triggerDrumHaptic(forceTest = false) {
+  if (!forceTest && state.courier?.drumVibrate === false) return;
   const now = performance.now();
-  if (now - lastDrumHapticMs < 20) return;
+  if (!forceTest && now - lastDrumHapticMs < 28) return;
   lastDrumHapticMs = now;
+  const durationMs = forceTest ? 30 : 14;
+  let fired = false;
   try {
     const haptics = window.Capacitor?.Plugins?.Haptics;
-    if (haptics?.selectionChanged) {
-      haptics.selectionChanged();
-      return;
-    }
     if (haptics?.vibrate) {
-      haptics.vibrate({ duration: 10 });
-      return;
+      haptics.vibrate({ duration: durationMs }).catch(() => {});
+      fired = true;
+    } else if (haptics?.impact) {
+      haptics.impact({ style: forceTest ? 'MEDIUM' : 'LIGHT' }).catch(() => {});
+      fired = true;
     }
   } catch {}
-  try {
-    if (navigator.vibrate && (!navigator.userActivation || navigator.userActivation.hasBeenActive)) navigator.vibrate(9);
-  } catch {}
+  if (!fired) {
+    try {
+      if (navigator.vibrate && (forceTest || !navigator.userActivation || navigator.userActivation.hasBeenActive)) {
+        navigator.vibrate(durationMs);
+      }
+    } catch {}
+  }
 }
 
 async function checkGithubUpdate() {
@@ -116,7 +145,7 @@ async function checkGithubUpdate() {
       }
       return;
     }
-    const isSame = remoteVer === APP_VERSION || remoteVer === APP_VERSION + '.0';
+    const isSame = !isRemoteVersionNewer(remoteVer);
     if (statusEl) {
       statusEl.innerHTML = isSame
         ? `✅ У тебя установлена актуальная релизная сборка (<b>v${esc(APP_VERSION)}</b> · на GitHub: <b>v${esc(remoteVer)}</b>).<div class="actions section"><a class="button soft small" href="${esc(downloadUrl)}" target="_blank" rel="noopener">⬇️ Перекачать Financier-release.apk</a></div>`
@@ -246,7 +275,6 @@ function mutate(fn) {
   validateState(next);
   persist(next);
   render();
-setTimeout(() => { checkStartupPaymentAlerts(); syncNativeNotifications(false); }, 600);
   syncNativeNotifications(false);
 }
 
@@ -431,15 +459,11 @@ async function copy(s) {
 }
 
 // Theme Management
-const mediaDark = window.matchMedia('(prefers-color-scheme: dark)');
 function applyTheme() {
-  const theme = state.appearance?.theme || 'auto';
-  const resolved = theme === 'auto' ? (mediaDark.matches ? 'dark' : 'light') : theme;
-  document.documentElement.dataset.theme = resolved;
+  document.documentElement.dataset.theme = 'dark';
   const meta = document.querySelector('meta[name=theme-color]');
-  if (meta) meta.content = resolved === 'dark' ? '#0b0f17' : '#f4f6fa';
+  if (meta) meta.content = '#090a0f';
 }
-mediaDark.addEventListener('change', applyTheme);
 
 // Modal Dialog Helper
 function modal(title, body, onSubmit, extraClass = '') {
@@ -538,32 +562,62 @@ function homeView() {
   const upcoming = upcomingPayments(state, addDays(today(), 7));
   const recent = [...state.transactions].sort((x, y) => y.date.localeCompare(x.date) || y.createdAt - x.createdAt).slice(0, 5);
   const savingsTotal = state.accounts.filter(acc => acc.kind === 'savings').reduce((n, acc) => n + balance(state, acc.id), 0);
+  const allAccountsTotal = state.accounts.reduce((n, acc) => n + balance(state, acc.id), 0);
   const oweTotal = state.debts.filter(d => personDirection(state, d.id) === 'owe').reduce((n, d) => n + debtRemaining(state, d.id), 0);
   const owedTotal = state.debts.filter(d => personDirection(state, d.id) === 'owed').reduce((n, d) => n + debtRemaining(state, d.id), 0);
+  const activeShift = state.courierShifts.find(x => x.startedAt && !x.endedAt);
+  let shiftClean = 0;
+  if (activeShift) {
+    const t = shiftTotals(state, activeShift), exp = shiftExpensesTotal(activeShift);
+    shiftClean = t.net - exp - (t.fuelCost || 0);
+  }
+  const isTotalMode = homeBalanceMode === 'total';
+  const heroVal = isTotalMode ? allAccountsTotal : a.free;
 
   return (
-    (!state.accounts.length ? `<div class="note"><strong>Начнём с твоих счетов.</strong> Добавь основную карту или наличные с текущим остатком. ${btn('addAccount', '+ Добавить счёт', '', 'small primary')}</div>` : '') +
+    (!state.accounts.length ? `<div class="note"><strong>Начнём с твоих счетов.</strong> Добавь карту или наличные с остатком. ${btn('addAccount', '+ Счёт', '', 'small primary')}</div>` : '') +
+    `<section class="flat-section glass-hero-card">` +
+      `<div class="glass-hero-top">` +
+        `<span class="glass-hero-label">${isTotalMode ? 'На всех счетах (с накоплениями)' : 'Свободные деньги до ' + date(a.end)}</span>` +
+        `<div class="glass-hero-amount ${heroVal < 0 ? 'negative' : ''}">${rub(heroVal)}</div>` +
+        `<div class="glass-hero-delta">${isTotalMode ? `В накоплениях: ${rub(savingsTotal)} · на картах: ${rub(a.cash)}` : (a.deficit ? `<span class="negative">Не хватает ${rub(a.deficit)} на обязательные</span>` : `Ориентир на день: ${rub(a.perDay)} · ${a.days} дн.`)}</div>` +
+      `</div>` +
+      `<div class="glass-pill-toggle" data-mode="${isTotalMode ? 'total' : 'free'}">` +
+        `<span class="glass-pill-thumb" aria-hidden="true"></span>` +
+        `<button type="button" class="glass-pill-tab ${!isTotalMode ? 'is-active' : ''}" data-action="setHomeBalanceMode" data-id="free">Свободно</button>` +
+        `<button type="button" class="glass-pill-tab ${isTotalMode ? 'is-active' : ''}" data-action="setHomeBalanceMode" data-id="total">Все счета</button>` +
+      `</div>` +
+      `<details class="glass-hero-details"><summary>Из чего складывается остаток</summary><div class="money-details">` +
+        [['Карты и наличные', a.cash], ['Планы и регулярные', -a.duePlans], ['Долги и рассрочки', -a.dueDebts], ['Налоговый резерв', -a.tax], ['Резерв накоплений', -a.savings]]
+          .map(([n, v]) => `<div class="row"><span class="row-main">${n}</span><b>${rub(v)}</b></div>`).join('') +
+      `</div></details>` +
+    `</section>` +
+
+    `<div class="glass-quick-grid">` +
+      (activeShift
+        ? `<button type="button" class="glass-quick-card" data-action="openDrumOrderModal" data-id="${esc(activeShift.id)}"><span class="gq-badge gq-indigo">➕</span><span class="gq-meta"><b>+ Заказ</b><small>Смена: ${rub(shiftClean)}</small></span></button>`
+        : `<button type="button" class="glass-quick-card" data-action="openWorkSubView" data-id="delivery"><span class="gq-badge gq-indigo">🛵</span><span class="gq-meta"><b>Курьерка</b><small>Начать смену</small></span></button>`) +
+      `<button type="button" class="glass-quick-card" data-action="quickTxType" data-id="expense"><span class="gq-badge gq-rose">↓</span><span class="gq-meta"><b>Расход</b><small>Покупки, бензин</small></span></button>` +
+      `<button type="button" class="glass-quick-card" data-action="quickTxType" data-id="income"><span class="gq-badge gq-emerald">↑</span><span class="gq-meta"><b>Доход</b><small>Чай, ремонт</small></span></button>` +
+      `<button type="button" class="glass-quick-card" data-action="quickTxType" data-id="debt"><span class="gq-badge gq-amber">🤝</span><span class="gq-meta"><b>Долги</b><small>${owedTotal > 0 ? '+' + rub(owedTotal) : oweTotal > 0 ? '−' + rub(oweTotal) : 'В расчёте'}</small></span></button>` +
+    `</div>` +
+
+    (state.quickActions.length
+      ? `<div class="glass-templates-strip">${state.quickActions.map(q => btn('useQuick', esc(q.name), q.id, 'small soft')).join('')}${btn('navigate', '⚙', 'quick', 'small ghost')}</div>`
+      : '') +
+
     activeShiftBanner() +
     (dueToday.length ? section('На сегодня и просроченные', planRows(dueToday)) : '') +
-    section('Свободные деньги',
-      `<div class="free-total"><strong class="${a.free < 0 ? 'negative' : ''}">${rub(a.free)}</strong><span>доступно после обязательств до ${date(a.end)}</span></div>` +
-      `<p>${a.deficit ? `Не хватает <b class="negative">${rub(a.deficit)}</b> на обязательные платежи` : `Ориентир на день: <b>${rub(a.perDay)}</b> · ${a.days} дн. до выплаты`}</p>` +
-      `<details><summary>Из чего складывается остаток</summary><div class="money-details">` +
-      [['Карты и наличные', a.cash], ['Планы и регулярные платежи', -a.duePlans], ['Долги и рассрочки к сроку', -a.dueDebts], ['Налоговый резерв', -a.tax], ['Резерв на накопления', -a.savings]]
-        .map(([n, v]) => `<div class="row"><span class="row-main">${n}</span><b>${rub(v)}</b></div>`).join('') +
-      `</div><p class="muted">Накопительные счета и ещё не полученный заработок со смен сюда не входят.</p></details>`
-    ) +
-    section('Быстрые шаблоны',
-      `<div class="quick-buttons">${state.quickActions.map(q => btn('useQuick', esc(q.name), q.id, 'soft')).join('') || '<p class="muted">Создай кнопку для частых трат (бензин, кофе, продукты) — счёт и категория подставятся сами.</p>'}</div>`,
-      btn('navigate', 'Настроить', 'quick', 'small ghost')
-    ) +
+
     `<div class="compact-stats">` +
       `<div><span>Доходы за месяц</span><b class="positive">${rub(m.income)}</b></div>` +
       `<div><span>Расходы за месяц</span><b>${rub(m.expense)}</b></div>` +
       `<div><span>В накоплениях</span><b>${rub(savingsTotal)}</b></div>` +
-      `<div><span>Я должен / мне должны</span><b>${rub(oweTotal)} / ${rub(owedTotal)}</b></div>` +
+      `<div><span>Долги (− / +)</span><b>${rub(oweTotal)} / ${rub(owedTotal)}</b></div>` +
     `</div>` +
-    section('Ближайшие платежи (7 дней)', upcoming.length ? upcoming.slice(0, 5).map(paymentRow).join('') : '<p class="muted empty-line">На ближайшие 7 дней обязательных платежей нет</p>', btn('navigate', 'Все планы →', 'purchases', 'small ghost')) +
+
+    (upcoming.length ? section('Ближайшие платежи (7 дн.)', upcoming.slice(0, 4).map(paymentRow).join(''), btn('navigate', 'Все →', 'purchases', 'small ghost')) : '') +
+
     `<div class="flat-columns">` +
       section('Последние операции', recent.map(row).join('') || '<p class="muted empty-line">Запиши первую покупку или доход</p>', btn('navigate', 'Все →', 'transactions', 'small ghost')) +
       section('Куда уходят деньги', bars(m.rootCategory, category, id => state.categories.find(c => c.id === id)?.color)) +
@@ -812,17 +866,24 @@ function accountsView() {
 function moreView() {
   const dueAlerts = duePaymentNotifications(state).length;
   const items = [
-    ['purchases', 'Платежи и регулярные' + (dueAlerts ? ` (${dueAlerts})` : ''), 'Разовые планы, аренда, подписки по расписанию и пуш-уведомления'],
-    ['forecast', 'Прогноз на 30 дней', 'Остаток денег по дням с учётом планов и выплат'],
-    ['monthly', 'Итог месяца', 'Сводка доходов, расходов, накоплений и долгов'],
-    ['earnings', 'Календарь денег', 'Наглядные столбцы доходов и расходов по дням'],
-    ['quick', 'Быстрые шаблоны', 'Кнопки частых трат и доходов в 1 касание'],
-    ['budget', 'Бюджет и лимиты', 'Автолимиты по прошлому месяцу и контроль категорий'],
-    ['reports', 'Отчёты и авторазбор', 'Факты по периоду, динамика и выписка для ИИ'],
-    ['categories', 'Категории', 'Настройка категорий и подкатегорий'],
-    ['settings', 'Настройки, пуши и бэкап', 'Уведомления о платежах, тема, копия в Telegram и защита базы']
+    ['settings', '⚙️', 'Настройки', 'Барабан, вибро, бэкап, GitHub', 'gq-indigo'],
+    ['purchases', '📅', 'Платежи' + (dueAlerts ? ` (${dueAlerts})` : ''), 'Планы и регулярные', 'gq-amber'],
+    ['earnings', '📊', 'Календарь', 'Доходы и траты по дням', 'gq-emerald'],
+    ['monthly', '🧾', 'Итог месяца', 'Сводка за период', 'gq-sky'],
+    ['forecast', '📈', 'Прогноз 30 дн.', 'Остаток по дням', 'gq-violet'],
+    ['budget', '🎯', 'Бюджет', 'Лимиты категорий', 'gq-rose'],
+    ['quick', '⚡', 'Шаблоны', 'Частые траты в 1 тап', 'gq-teal'],
+    ['categories', '🏷', 'Категории', 'Расходы и доходы', 'gq-amber'],
+    ['reports', '📑', 'Отчёты', 'Разбор и выписка', 'gq-indigo']
   ];
-  return `<div class="bento-menu">${items.map(([id, t, sub]) => listButton('navigate', t, sub, id)).join('')}</div>`;
+  return `<div class="glass-quick-grid more-tiles-grid">` +
+    items.map(([id, ico, title, sub, cls]) =>
+      `<button type="button" class="glass-quick-card" data-action="navigate" data-id="${id}">` +
+        `<span class="gq-badge ${cls}">${ico}</span>` +
+        `<span class="gq-meta"><b>${esc(title)}</b><small>${esc(sub)}</small></span>` +
+      `</button>`
+    ).join('') +
+  `</div>`;
 }
 
 function budgetView() {
@@ -1045,87 +1106,63 @@ function monthlyView() {
 }
 
 function settingsView() {
-  const curTheme = state.appearance?.theme || 'auto';
   const nf = state.notifications || { enabled: true, dayBefore: true, sameDay: true, overdueNextDay: true, hour: 10 };
   const dueAlerts = duePaymentNotifications(state);
   const drumSens = Number(state.courier?.drumSensitivity ?? 3);
   const drumVib = state.courier?.drumVibrate !== false;
-  const sensLabels = {
-    1: '1 · Точный шаг',
-    2: '2 · Мягкий',
-    3: '3 · Стандарт',
-    4: '4 · Быстрый накат',
-    5: '5 · Свободный маховик'
-  };
+  const sensLabels = { 1: 'Точный', 2: 'Мягкий', 3: 'Стандарт', 4: 'Быстрый', 5: 'Маховик' };
+
   return `<div class="actions toolbar">${btn('navigate', '← Ещё', 'more', 'small ghost')}</div>` +
-    section('🔄 Контроль версий и автообновление (GitHub Release)',
-      `<div class="compact-stats">` +
-        `<div><span>Текущая сборка</span><b class="positive">v${APP_VERSION} Release</b><small>Единая подпись APK</small></div>` +
-        `<div><span>Репозиторий</span><b>AskPL/financier</b><small>Обновление поверх без сноса</small></div>` +
-      `</div>` +
-      `<div class="actions">` +
-        `${btn('checkGithubUpdate', '🔍 Проверить обновление на GitHub', '', 'primary')}` +
-        `<a class="button soft small" href="${GITHUB_RELEASE_APK_URL}" target="_blank" rel="noopener">⬇️ Скачать Release APK</a>` +
-        `<a class="button ghost small" href="https://github.com/${GITHUB_REPO}/releases" target="_blank" rel="noopener">Страница релизов ↗</a>` +
-      `</div>` +
-      `<div class="note section" id="githubUpdateStatus">Нажми «Проверить обновление», чтобы сверить версию с репозиторием <b>github.com/AskPL/financier</b>. Новый Release APK ставится поверх старого за пару секунд, все данные остаются на месте.</div>`
-    ) +
-    section('🎛 Барабан заказов: чувствительность и вибрация',
-      `<p class="muted">Настрой под свой палец, насколько легко и далеко прокручивается барабан суммы при резком свайпе, и включи тактильную отдачу на каждое деление:</p>` +
-      `<div class="field section">` +
-        `<span>Чувствительность и инерция барабана: <b>${sensLabels[drumSens] || sensLabels[3]}</b></span>` +
+    section('🎛 Барабан, вибрация и смена',
+      `<div class="field">` +
+        `<span>Чувствительность барабана: <b>${drumSens}/5 · ${sensLabels[drumSens] || 'Стандарт'}</b></span>` +
         `<div class="segmented segmented-5col">` +
           [1, 2, 3, 4, 5].map(lvl => `<button type="button" class="${drumSens === lvl ? 'primary' : 'ghost'}" data-action="setDrumSens" data-id="${lvl}">${lvl}</button>`).join('') +
         `</div>` +
       `</div>` +
-      `<div class="actions section">` +
-        `<button type="button" class="${drumVib ? 'primary' : 'ghost'} small" data-action="toggleDrumVibrate">📳 Вибрация при прокрутке барабана: ${drumVib ? 'ВКЛ' : 'ВЫКЛ'}</button>` +
-      `</div>`
-    ) +
-    section('🔔 Уведомления о скорых платежах',
-      `<p class="muted">Напоминания о планах, рассрочках и долгах: за 1 день до срока, в день платежа (если не оплачено) и на следующий день при просрочке.</p>` +
-      `<div class="compact-stats">` +
-        `<div><span>Статус пушей</span><b class="${nf.enabled ? 'positive' : 'muted'}">${nf.enabled ? 'Включены' : 'Выключены'}</b><small>Время: ${String(nf.hour ?? 10).padStart(2, '0')}:00</small></div>` +
-        `<div><span>Режимы</span><b>${[nf.dayBefore ? 'За 1 дн.' : '', nf.sameDay ? 'В день' : '', nf.overdueNextDay ? 'Просрочка' : ''].filter(Boolean).join(' · ') || 'Нет'}</b><small>Правила контроля</small></div>` +
-        `<div><span>Горящих сейчас</span><b class="${dueAlerts.length ? 'expected-text' : 'positive'}">${dueAlerts.length} шт.</b><small>${dueAlerts.length ? 'Требуют внимания' : 'Всё чисто'}</small></div>` +
+      `<div class="actions">` +
+        `<button type="button" class="${drumVib ? 'primary' : 'ghost'} small" data-action="toggleDrumVibrate">📳 Вибрация: ${drumVib ? 'ВКЛ' : 'ВЫКЛ'}</button>` +
+        `<button type="button" class="soft small" data-action="testDrumVibrate">⚡ Тест вибро</button>` +
       `</div>` +
       `<div class="actions">` +
-        `${btn('notificationsModal', '⚙️ Настроить уведомления', '', 'primary')}` +
-        `${btn('testNotification', '🔔 Проверить уведомление сейчас', '', 'soft')}` +
+        `${btn('fuelSettings', `⛽ ${state.courier.fuelPer100 ?? 9.5} л · ${decimal(state.courier.fuelPrice ?? 5850)} ₽`, '', 'small ghost')}` +
+        `${btn('taxSettings', `Налог ${state.courier.taxPercent ?? 4}%`, '', 'small ghost')}` +
+        `${taxReserve(state) > 0 ? btn('payTax', 'Оплатить налог', '', 'small soft') : ''}` +
       `</div>`
     ) +
-    section('Тема и внешний вид',
-      `<div class="theme-picker">${[['auto', 'Авто (система)'], ['light', 'Светлая'], ['dark', 'Тёмная (OLED)']].map(([id, n]) => btn('setTheme', n, id, curTheme === id ? 'primary' : 'ghost')).join('')}</div>` +
-      `<p class="muted">Дизайн-система Android 2026 (Material 3 Expressive). Тёмная тема оптимизирована под AMOLED-экраны.</p>`
-    ) +
-    section('Модульные базы (3-в-1) и резервные копии',
-      `<p class="muted">Данные разделены на 3 независимых отсека (<b>Финансы</b>, <b>Курьерка</b>, <b>Ремонт + подписи</b>). Можно выгружать и восстанавливать как всю базу разом, так и любой модуль отдельно:</p>` +
+    section('🔔 Уведомления',
       `<div class="actions">` +
-        `${btn('shareBackup', '📤 Полный бэкап (все 3 базы)', '', 'primary')}` +
-        `${btn('restore', '📥 Восстановить (текст / файл / модуль)', '', 'soft')}` +
-        `${btn('backupText', '📋 Копия текстом', '', 'ghost')}` +
+        `<span class="pill ${nf.enabled ? 'essential' : ''}">${nf.enabled ? `Вкл · ${String(nf.hour ?? 10).padStart(2, '0')}:00` : 'Выключены'}</span>` +
+        `${dueAlerts.length ? `<span class="pill expected-text">Горящих: ${dueAlerts.length}</span>` : ''}` +
+        `${btn('notificationsModal', 'Настроить', '', 'small primary')}` +
+        `${btn('testNotification', 'Тест пуша', '', 'small soft')}` +
+      `</div>`
+    ) +
+    section('💾 Резервные копии (3 базы)',
+      `<div class="actions">` +
+        `${btn('shareBackup', '📤 Полный бэкап', '', 'small primary')}` +
+        `${btn('restore', '📥 Восстановить', '', 'small soft')}` +
+        `${btn('backupText', '📋 Текстом', '', 'small ghost')}` +
       `</div>` +
-      `<div class="sub-box section">` +
-        `<h3>Раздельная выгрузка по 3 базам</h3>` +
+      `<details class="history-spoiler"><summary>Отдельные базы (Финансы / Курьерка / Ремонт) и автокопии</summary>` +
         `<div class="actions section">` +
-          `${btn('shareModuleBackup', '💸 Траты и счета', 'finance', 'small soft')}` +
+          `${btn('shareModuleBackup', '💸 Финансы', 'finance', 'small soft')}` +
           `${btn('shareModuleBackup', '🛵 Курьерка', 'courier', 'small soft')}` +
-          `${btn('shareModuleBackup', '🛠 Ремонт и клиенты', 'repair', 'small soft')}` +
-          `${btn('backupModule', 'Скачать .json (Ремонт)', 'repair', 'small ghost')}` +
+          `${btn('shareModuleBackup', '🛠 Ремонт', 'repair', 'small soft')}` +
+          `${btn('autoCopies', 'Автокопии (14 дн.)', '', 'small ghost')}` +
+          `${btn('restoreIDB', 'Из IndexedDB', '', 'small ghost')}` +
         `</div>` +
+      `</details>`
+    ) +
+    section(`🔄 Версия v${APP_VERSION} Dark Glass и сервис`,
+      `<div class="actions">` +
+        `${btn('checkGithubUpdate', '🔍 Проверить GitHub', '', 'small primary')}` +
+        `<a class="button soft small" href="${GITHUB_RELEASE_APK_URL}" target="_blank" rel="noopener">⬇️ APK</a>` +
+        `${btn('refreshApp', 'Кэш', '', 'small ghost')}` +
+        `${btn('demo', 'Демо', '', 'small ghost')}` +
+        `${btn('reset', 'Сброс', '', 'small danger')}` +
       `</div>` +
-      `<div class="actions section">` +
-        `${btn('autoCopies', 'Автокопии (14 дн.)', '', 'soft')}` +
-        `${btn('restoreIDB', 'Восстановить из IndexedDB', '', 'ghost')}` +
-      `</div>`
-    ) +
-    section('Доставка: налог и расход бензина',
-      `<p>Налог по умолчанию: <b>${state.courier.taxPercent ?? 0}%</b> (в резерве: <b>${rub(taxReserve(state))}</b>) · Авто: <b>${state.courier.fuelPer100 ?? 9.5} л/100 км</b> по <b>${decimal(state.courier.fuelPrice ?? 5850)} ₽/л</b></p>` +
-      `<div class="actions">${btn('fuelSettings', '⛽ Расход и цена бензина', '', 'primary')}${btn('taxSettings', 'Настроить % налога', '', 'soft')}${btn('payTax', 'Оплата налога', '', 'ghost')}${btn('navigate', 'Категории →', 'categories', 'ghost')}</div>`
-    ) +
-    section('Обслуживание и демо-режим',
-      `<div class="actions">${btn('refreshApp', '🔄 Обновить кэш приложения', '', 'soft')}${btn('demo', 'Загрузить демо-данные', '', 'ghost')}${btn('reset', 'Очистить все данные', '', 'danger small')}</div>` +
-      `<p class="muted section">Финансист 3.0 · Чистый движок (core.js + app.js + styles.css) без внешних трекеров и серверов.</p>`
+      `<div class="note section" id="githubUpdateStatus">Репозиторий: <b>AskPL/financier</b> · тема: Dark Glass (только тёмная).</div>`
     );
 }
 
@@ -2065,19 +2102,21 @@ function deliveryOrderDrumModal(shiftId) {
   drumRubles = 200;
   drumKopeks = 0;
 
+  const SLOT_OFFSETS = [-3, -2, -1, 0, 1, 2, 3];
+  const ITEM_H = 42;
+
   const renderWheelSlots = (centerVal, isKop = false) => {
     const fmt = (v) => isKop ? String(((v % 100) + 100) % 100).padStart(2, '0') : String(Math.max(0, v));
-    return [-2, -1, 0, 1, 2].map(offset => {
+    return SLOT_OFFSETS.map(offset => {
       const val = isKop ? (((centerVal + offset) % 100) + 100) % 100 : Math.max(0, centerVal + offset);
       const cls = offset === 0 ? 'drum-slot-center' : Math.abs(offset) === 1 ? 'drum-slot-near' : 'drum-slot-far';
-      return `<div class="drum-slot ${cls}" data-slot-offset="${offset}">${fmt(val)}</div>`;
+      return `<div class="drum-slot ${cls}">${fmt(val)}</div>`;
     }).join('');
   };
 
   modal('➕ Новый заказ в смену',
     `<div class="drum-modal-body">` +
       `<div class="drum-orders-selector">` +
-        `<span class="label">Количество заказов в поездке:</span>` +
         `<div class="segmented segmented-4col" id="modalOrderCountBtns">` +
           `<button type="button" class="primary" data-modal-order-preset="1">1<b>200 ₽</b></button>` +
           `<button type="button" class="ghost" data-modal-order-preset="2">2<b>310 ₽</b></button>` +
@@ -2085,13 +2124,13 @@ function deliveryOrderDrumModal(shiftId) {
           `<button type="button" class="ghost" data-modal-order-preset="4+">4+<b>500 ₽</b></button>` +
         `</div>` +
         `<div id="modalCustomOrdersWrap" class="custom-orders-modal-row" hidden>` +
-          `<label class="field"><span>Укажи точное число заказов (4 и более)</span><input type="number" id="modalCustomOrdersInp" data-no-math="true" value="4" min="4" max="100"></label>` +
+          `<label class="field"><span>Точное число заказов (4+)</span><input type="number" id="modalCustomOrdersInp" data-no-math="true" value="4" min="4" max="100"></label>` +
         `</div>` +
       `</div>` +
 
       `<div class="alarm-Display-box modal-alarm-display">` +
         `<div class="alarm-display-header">` +
-          `<span id="modalOrderAvgCaption">Выбрано: <b>1 заказ</b> · базовая ставка <b>200 ₽</b></span>` +
+          `<span id="modalOrderAvgCaption">Выбрано: <b>1 заказ</b> · база: <b>200 ₽</b></span>` +
         `</div>` +
         `<div class="alarm-main-input-wrap">` +
           `<input type="text" inputmode="decimal" data-no-math="true" class="alarm-main-input" id="modalDrumAmountInput" value="${esc(formatDrumString(drumRubles, drumKopeks))}" placeholder="200">` +
@@ -2104,7 +2143,7 @@ function deliveryOrderDrumModal(shiftId) {
           `<div class="alarm-drum-title">Рубли (₽)</div>` +
           `<div class="inertia-drum-viewport" id="rubDrumViewport" data-wheel-kind="rub">` +
             `<div class="inertia-drum-lens"></div>` +
-            `<div class="inertia-drum-track" id="rubDrumTrack">${renderWheelSlots(drumRubles, false)}</div>` +
+            `<div class="inertia-drum-track track-7slots" id="rubDrumTrack">${renderWheelSlots(drumRubles, false)}</div>` +
           `</div>` +
           `<div class="drum-fine-btns">` +
             `<button type="button" class="small ghost" data-modal-drum-step="rub|-10">−10</button>` +
@@ -2117,10 +2156,10 @@ function deliveryOrderDrumModal(shiftId) {
         `<div class="alarm-drum-sep">:</div>` +
 
         `<div class="alarm-drum-col">` +
-          `<div class="alarm-drum-title">Копейки (коп)</div>` +
+          `<div class="alarm-drum-title">Копейки</div>` +
           `<div class="inertia-drum-viewport" id="kopDrumViewport" data-wheel-kind="kop">` +
             `<div class="inertia-drum-lens"></div>` +
-            `<div class="inertia-drum-track" id="kopDrumTrack">${renderWheelSlots(drumKopeks, true)}</div>` +
+            `<div class="inertia-drum-track track-7slots" id="kopDrumTrack">${renderWheelSlots(drumKopeks, true)}</div>` +
           `</div>` +
           `<div class="drum-fine-btns">` +
             `<button type="button" class="small ghost" data-modal-drum-step="kop|-10">−10</button>` +
@@ -2132,7 +2171,7 @@ function deliveryOrderDrumModal(shiftId) {
       `</div>` +
 
       `<div class="alarm-submit-row">` +
-        `<button type="button" class="primary alarm-save-btn" id="modalSaveOrderBtn">✅ Записать заказ в смену</button>` +
+        `<button type="button" class="primary alarm-save-btn" id="modalSaveOrderBtn">✅ Записать заказ</button>` +
         `<button type="button" class="ghost" id="modalSaveNoAmountBtn">Без суммы</button>` +
       `</div>` +
     `</div>`,
@@ -2146,22 +2185,30 @@ function deliveryOrderDrumModal(shiftId) {
   const customWrap = dialog.querySelector('#modalCustomOrdersWrap');
   const customInp = dialog.querySelector('#modalCustomOrdersInp');
 
-  const rubSlotEls = rubTrack ? [...rubTrack.querySelectorAll('.drum-slot')] : [];
-  const kopSlotEls = kopTrack ? [...kopTrack.querySelectorAll('.drum-slot')] : [];
-  const offsets = [-2, -1, 0, 1, 2];
+  const rubSlots = rubTrack ? [...rubTrack.querySelectorAll('.drum-slot')] : [];
+  const kopSlots = kopTrack ? [...kopTrack.querySelectorAll('.drum-slot')] : [];
 
-  // Fast zero-reflow slot text updater (never rebuilds innerHTML during spin)
-  const syncModalDrumUi = (updateInput = true) => {
-    for (let i = 0; i < 5; i++) {
-      const off = offsets[i];
-      if (rubSlotEls[i]) {
-        rubSlotEls[i].textContent = String(Math.max(0, drumRubles + off));
-      }
-      if (kopSlotEls[i]) {
-        const kv = (((drumKopeks + off) % 100) + 100) % 100;
-        kopSlotEls[i].textContent = String(kv).padStart(2, '0');
+  let rubPos = drumRubles;
+  let kopPos = drumKopeks;
+
+  const paintWheel = (slots, trackEl, posFloat, isKop) => {
+    const center = Math.round(posFloat);
+    const frac = posFloat - center; // -0.5 .. +0.5
+    const shiftPx = -frac * ITEM_H;
+    for (let i = 0; i < 7; i++) {
+      const v = center + SLOT_OFFSETS[i];
+      if (slots[i]) {
+        slots[i].textContent = isKop
+          ? String(((v % 100) + 100) % 100).padStart(2, '0')
+          : (v < 0 ? '' : String(v));
       }
     }
+    if (trackEl) {
+      trackEl.style.transform = `translate3d(0, ${shiftPx.toFixed(2)}px, 0)`;
+    }
+  };
+
+  const syncHeaderAndInput = (updateInput = true) => {
     if (updateInput && amountInp) {
       amountInp.value = formatDrumString(drumRubles, drumKopeks);
     }
@@ -2173,109 +2220,69 @@ function deliveryOrderDrumModal(shiftId) {
     }
   };
 
-  // Smooth animated transition to a target value (for preset buttons 1->200, 2->310, 3->400, 4+->500)
-  let animRaf = null;
-  const animateDrumTo = (targetRub, targetKop = 0) => {
-    if (animRaf) cancelAnimationFrame(animRaf);
-    const startRub = drumRubles;
-    const diff = targetRub - startRub;
-    if (diff === 0 && drumKopeks === targetKop) {
-      syncModalDrumUi(true);
-      return;
-    }
-    const duration = 240;
-    const t0 = performance.now();
-    let prevInt = startRub;
-    const tick = (now) => {
-      const p = Math.min(1, (now - t0) / duration);
-      const ease = 1 - Math.pow(1 - p, 3);
-      const floatVal = startRub + diff * ease;
-      drumRubles = Math.round(floatVal);
-      drumKopeks = targetKop;
-      if (drumRubles !== prevInt) {
-        prevInt = drumRubles;
-        triggerDrumHaptic();
-      }
-      if (rubTrack) {
-        const subShift = (floatVal - drumRubles) * -42;
-        rubTrack.style.transition = 'none';
-        rubTrack.style.transform = `translate3d(0, ${subShift.toFixed(1)}px, 0)`;
-      }
-      syncModalDrumUi(true);
-      if (p < 1) {
-        animRaf = requestAnimationFrame(tick);
-      } else {
-        drumRubles = targetRub;
-        drumKopeks = targetKop;
-        if (rubTrack) {
-          rubTrack.style.transition = 'transform 0.14s ease-out';
-          rubTrack.style.transform = 'translate3d(0, 0, 0)';
-        }
-        syncModalDrumUi(true);
-      }
-    };
-    animRaf = requestAnimationFrame(tick);
-  };
-
-  // Attach high-inertia physics scrolling scaled by state.courier.drumSensitivity
-  const attachInertiaWheel = (viewportEl, trackEl, kind) => {
-    const ITEM_H = 42;
+  // Continuous float physics controller for each wheel (zero jumps, 7-slot buffer, 80ms velocity history)
+  const createWheelController = (viewportEl, trackEl, slots, kind) => {
+    const isKop = kind === 'kop';
     let dragging = false;
     let lastY = 0;
-    let lastT = 0;
-    let velocityY = 0; // px per ms
-    let accumY = 0;
-    let inertiaId = null;
+    let samples = []; // { t, y }
+    let rafId = null;
 
-    const stepValue = (steps) => {
-      if (!steps) return;
-      if (kind === 'rub') {
-        const prev = drumRubles;
-        drumRubles = Math.max(0, drumRubles + steps);
-        if (drumRubles !== prev) triggerDrumHaptic();
+    const getPos = () => isKop ? kopPos : rubPos;
+    const setPos = (nextFloat, emitHaptic = true, updateInput = true) => {
+      const clamped = isKop ? nextFloat : Math.max(0, nextFloat);
+      const prevInt = isKop ? drumKopeks : drumRubles;
+      if (isKop) {
+        kopPos = clamped;
+        const wrapped = ((Math.round(kopPos) % 100) + 100) % 100;
+        if (wrapped !== prevInt) {
+          drumKopeks = wrapped;
+          if (emitHaptic) triggerDrumHaptic();
+        }
       } else {
-        let nextK = drumKopeks + steps;
-        while (nextK < 0) {
-          if (drumRubles > 0) { drumRubles--; nextK += 100; } else { nextK = 0; break; }
+        rubPos = clamped;
+        const nextInt = Math.max(0, Math.round(rubPos));
+        if (nextInt !== prevInt) {
+          drumRubles = nextInt;
+          if (emitHaptic) triggerDrumHaptic();
         }
-        while (nextK >= 100) {
-          drumRubles++; nextK -= 100;
-        }
-        drumKopeks = nextK;
-        triggerDrumHaptic();
       }
-      syncModalDrumUi(true);
+      paintWheel(slots, trackEl, clamped, isKop);
+      syncHeaderAndInput(updateInput);
     };
 
-    const stopInertia = () => {
-      if (inertiaId) {
-        cancelAnimationFrame(inertiaId);
-        inertiaId = null;
-      }
-      trackEl.style.transition = 'transform 0.18s cubic-bezier(0.22, 1, 0.36, 1)';
-      trackEl.style.transform = 'translate3d(0, 0, 0)';
+    const cancelAnim = () => {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
     };
 
-    const applyDisplacement = (dy) => {
-      accumY += dy;
-      if (Math.abs(accumY) >= ITEM_H) {
-        const stepsCount = Math.trunc(Math.abs(accumY) / ITEM_H);
-        const dir = accumY < 0 ? 1 : -1; // swipe up (dy < 0) increases number
-        stepValue(dir * stepsCount);
-        accumY += dir * stepsCount * ITEM_H;
+    const animateTo = (targetInt, duration = 220) => {
+      cancelAnim();
+      const startPos = getPos();
+      const diff = targetInt - startPos;
+      if (Math.abs(diff) < 0.01) {
+        setPos(targetInt, false, true);
+        return;
       }
-      trackEl.style.transition = 'none';
-      trackEl.style.transform = `translate3d(0, ${accumY.toFixed(1)}px, 0)`;
+      const t0 = performance.now();
+      const step = (now) => {
+        const p = Math.min(1, (now - t0) / duration);
+        const ease = 1 - Math.pow(1 - p, 3);
+        setPos(startPos + diff * ease, true, true);
+        if (p < 1) {
+          rafId = requestAnimationFrame(step);
+        } else {
+          rafId = null;
+          setPos(targetInt, false, true);
+        }
+      };
+      rafId = requestAnimationFrame(step);
     };
 
     viewportEl.addEventListener('pointerdown', e => {
-      if (inertiaId) { cancelAnimationFrame(inertiaId); inertiaId = null; }
+      cancelAnim();
       dragging = true;
       lastY = e.clientY;
-      lastT = performance.now();
-      velocityY = 0;
-      accumY = 0;
-      trackEl.style.transition = 'none';
+      samples = [{ t: performance.now(), y: e.clientY }];
       try { viewportEl.setPointerCapture(e.pointerId); } catch {}
     });
 
@@ -2284,68 +2291,79 @@ function deliveryOrderDrumModal(shiftId) {
       e.preventDefault();
       const now = performance.now();
       const dy = e.clientY - lastY;
-      const dt = Math.max(1, now - lastT);
-      const sens = Number(state.courier?.drumSensitivity ?? 3);
-      const dragGain = 0.75 + sens * 0.22; // higher sensitivity moves more steps per finger movement
-      const instV = (dy * dragGain) / dt;
-      velocityY = velocityY * 0.55 + instV * 0.45;
       lastY = e.clientY;
-      lastT = now;
-      applyDisplacement(dy * dragGain);
+      const sens = Number(state.courier?.drumSensitivity ?? 3);
+      const dragGain = 0.8 + sens * 0.22;
+      // Swipe up (dy < 0) increases number
+      setPos(getPos() - (dy * dragGain) / ITEM_H, true, true);
+      samples.push({ t: now, y: e.clientY });
+      while (samples.length > 2 && now - samples[0].t > 90) samples.shift();
     });
 
-    const finishGesture = (e) => {
+    const onEnd = (e) => {
       if (!dragging) return;
       dragging = false;
-      if (Math.abs(accumY) < 6 && Math.abs(velocityY) < 0.08) {
+      const now = performance.now();
+      while (samples.length > 2 && now - samples[0].t > 100) samples.shift();
+      const first = samples[0], last = samples[samples.length - 1];
+      const dt = Math.max(12, (last?.t || now) - (first?.t || now));
+      const totalDy = (last?.y ?? lastY) - (first?.y ?? lastY);
+
+      // Single tap near top or bottom of wheel steps by -1 / +1
+      if (Math.abs(totalDy) < 5 && dt < 220) {
         const rect = viewportEl.getBoundingClientRect();
         const relY = (e.clientY || lastY) - rect.top;
-        if (relY < rect.height * 0.36) stepValue(-1);
-        else if (relY > rect.height * 0.64) stepValue(1);
-        stopInertia();
+        const curInt = Math.round(getPos());
+        if (relY < rect.height * 0.36) animateTo(isKop ? curInt - 1 : Math.max(0, curInt - 1), 140);
+        else if (relY > rect.height * 0.64) animateTo(curInt + 1, 140);
+        else animateTo(curInt, 120);
         return;
       }
+
       const sens = Number(state.courier?.drumSensitivity ?? 3);
-      const velScale = 16 + sens * 7.5; // 23.5 .. 53.5
-      const maxFrameV = 26 + sens * 14; // up to 96 px/frame on turbo sensitivity
-      const friction = 0.946 + sens * 0.008; // 0.954 .. 0.986 long flywheel tail
-      let v = Math.max(-maxFrameV, Math.min(maxFrameV, velocityY * velScale));
-      if (Math.abs(v) > 1.8) {
-        const spinFrame = () => {
-          applyDisplacement(v);
-          v *= friction;
-          if (Math.abs(v) > 0.55) {
-            inertiaId = requestAnimationFrame(spinFrame);
+      const pxPerMs = totalDy / dt; // negative = swiped up (increase)
+      const boost = 14 + sens * 7; // items/sec scale
+      let velItemsPerFrame = (-pxPerMs * boost) / ITEM_H;
+      const maxVel = 0.9 + sens * 0.45; // up to 3.15 items per frame
+      velItemsPerFrame = Math.max(-maxVel, Math.min(maxVel, velItemsPerFrame));
+      const friction = 0.935 + sens * 0.008; // 0.943 .. 0.975
+
+      if (Math.abs(velItemsPerFrame) > 0.06) {
+        const spin = () => {
+          setPos(getPos() + velItemsPerFrame, true, true);
+          velItemsPerFrame *= friction;
+          if (Math.abs(velItemsPerFrame) > 0.025) {
+            rafId = requestAnimationFrame(spin);
           } else {
-            if (Math.abs(accumY) > ITEM_H * 0.42) {
-              stepValue(accumY < 0 ? 1 : -1);
-            }
-            accumY = 0;
-            stopInertia();
+            animateTo(Math.round(getPos()), 140);
           }
         };
-        inertiaId = requestAnimationFrame(spinFrame);
+        rafId = requestAnimationFrame(spin);
       } else {
-        if (Math.abs(accumY) > ITEM_H * 0.42) {
-          stepValue(accumY < 0 ? 1 : -1);
-        }
-        accumY = 0;
-        stopInertia();
+        animateTo(Math.round(getPos()), 130);
       }
     };
 
-    viewportEl.addEventListener('pointerup', finishGesture);
-    viewportEl.addEventListener('pointercancel', finishGesture);
+    viewportEl.addEventListener('pointerup', onEnd);
+    viewportEl.addEventListener('pointercancel', onEnd);
     viewportEl.addEventListener('wheel', e => {
       e.preventDefault();
-      stepValue(e.deltaY > 0 ? 1 : -1);
+      cancelAnim();
+      const cur = Math.round(getPos());
+      animateTo(cur + (e.deltaY > 0 ? 1 : -1), 110);
     }, { passive: false });
+
+    return { animateTo, setPos, cancelAnim };
   };
 
-  attachInertiaWheel(dialog.querySelector('#rubDrumViewport'), rubTrack, 'rub');
-  attachInertiaWheel(dialog.querySelector('#kopDrumViewport'), kopTrack, 'kop');
+  const rubWheel = createWheelController(dialog.querySelector('#rubDrumViewport'), rubTrack, rubSlots, 'rub');
+  const kopWheel = createWheelController(dialog.querySelector('#kopDrumViewport'), kopTrack, kopSlots, 'kop');
 
-  // Order count buttons: 1 -> 200, 2 -> 310, 3 -> 400, 4+ -> 500
+  // Initial clean paint
+  paintWheel(rubSlots, rubTrack, rubPos, false);
+  paintWheel(kopSlots, kopTrack, kopPos, true);
+  syncHeaderAndInput(true);
+
   dialog.querySelectorAll('[data-modal-order-preset]').forEach(b => {
     b.onclick = () => {
       const val = b.dataset.modalOrderPreset;
@@ -2357,13 +2375,14 @@ function deliveryOrderDrumModal(shiftId) {
         quickOrders = Math.max(4, Number(customInp?.value) || 4);
         customWrap.hidden = false;
         setTimeout(() => { customInp.focus(); customInp.select(); }, 30);
-        animateDrumTo(500, 0);
+        rubWheel.animateTo(500, 220);
+        kopWheel.animateTo(0, 160);
       } else {
         quickPlusMode = false;
         quickOrders = Number(val);
         customWrap.hidden = true;
-        const targetRub = Math.floor(presetOrderAmountCents(quickOrders) / 100);
-        animateDrumTo(targetRub, 0);
+        rubWheel.animateTo(Math.floor(presetOrderAmountCents(quickOrders) / 100), 220);
+        kopWheel.animateTo(0, 160);
       }
     };
   });
@@ -2371,7 +2390,7 @@ function deliveryOrderDrumModal(shiftId) {
   if (customInp) {
     customInp.oninput = () => {
       quickOrders = Math.max(4, Number(customInp.value) || 4);
-      syncModalDrumUi(false);
+      syncHeaderAndInput(false);
     };
   }
 
@@ -2380,19 +2399,9 @@ function deliveryOrderDrumModal(shiftId) {
       const [kind, deltaStr] = b.dataset.modalDrumStep.split('|');
       const delta = Number(deltaStr);
       if (kind === 'rub') {
-        animateDrumTo(Math.max(0, drumRubles + delta), drumKopeks);
+        rubWheel.animateTo(Math.max(0, drumRubles + delta), 150);
       } else {
-        let nextK = drumKopeks + delta;
-        let nextR = drumRubles;
-        while (nextK < 0) {
-          if (nextR > 0) { nextR--; nextK += 100; } else { nextK = 0; break; }
-        }
-        while (nextK >= 100) {
-          nextR++; nextK -= 100;
-        }
-        drumRubles = nextR;
-        drumKopeks = nextK;
-        syncModalDrumUi(true);
+        kopWheel.animateTo(Math.round(kopPos) + delta, 150);
       }
     };
   });
@@ -2401,14 +2410,26 @@ function deliveryOrderDrumModal(shiftId) {
     amountInp.addEventListener('input', () => {
       const clean = String(amountInp.value || '').replace(',', '.');
       const [rPart, kPart] = clean.split('.');
-      if (/^\d+$/.test(rPart || '')) drumRubles = Number(rPart);
-      if (kPart !== undefined && /^\d{1,2}$/.test(kPart)) drumKopeks = Number(kPart.padEnd(2, '0'));
-      else if (kPart === undefined) drumKopeks = 0;
-      syncModalDrumUi(false);
+      if (/^\d+$/.test(rPart || '')) {
+        drumRubles = Number(rPart);
+        rubPos = drumRubles;
+        paintWheel(rubSlots, rubTrack, rubPos, false);
+      }
+      if (kPart !== undefined && /^\d{1,2}$/.test(kPart)) {
+        drumKopeks = Number(kPart.padEnd(2, '0'));
+        kopPos = drumKopeks;
+        paintWheel(kopSlots, kopTrack, kopPos, true);
+      } else if (kPart === undefined) {
+        drumKopeks = 0;
+        kopPos = 0;
+        paintWheel(kopSlots, kopTrack, kopPos, true);
+      }
     });
   }
 
   dialog.querySelector('#modalSaveOrderBtn').onclick = () => {
+    rubWheel.cancelAnim();
+    kopWheel.cancelAnim();
     const rawVal = (amountInp?.value || '').trim();
     const amtCents = rawVal ? cents(rawVal) : (drumRubles * 100 + drumKopeks);
     const ordCount = quickPlusMode ? Math.max(4, Number(customInp?.value) || 4) : quickOrders;
@@ -2417,6 +2438,8 @@ function deliveryOrderDrumModal(shiftId) {
   };
 
   dialog.querySelector('#modalSaveNoAmountBtn').onclick = () => {
+    rubWheel.cancelAnim();
+    kopWheel.cancelAnim();
     const ordCount = quickPlusMode ? Math.max(4, Number(customInp?.value) || 4) : quickOrders;
     dialog.close();
     quickAddDelivery(x.id, true, null, ordCount);
@@ -2714,14 +2737,12 @@ function filterModal() {
       if (next.from && next.to && next.from > next.to) throw Error('Проверь период');
       filters = next;
       render();
-setTimeout(() => { checkStartupPaymentAlerts(); syncNativeNotifications(false); }, 600);
     }
   );
   dialog.querySelector('#clearFilters').onclick = () => {
     filters = { from: '', to: '', category: '', importance: '', search: '', typeGroup: '' };
     dialog.close();
     render();
-setTimeout(() => { checkStartupPaymentAlerts(); syncNativeNotifications(false); }, 600);
   };
   dialog.querySelector('[type=submit]').textContent = 'Применить';
 }
@@ -2749,7 +2770,7 @@ function restoreModal() {
     `</div>` +
     `<label class="field section"><span>Текст резервной копии JSON</span><textarea id="restoreJsonText" rows="6" placeholder='Вставь сюда скопированный JSON: {"version":1, ...}'></textarea></label>` +
     `<label class="file-picker-card section" for="restoreFileInput"><span class="file-picker-icon">📂</span><span class="file-picker-text"><b id="restoreFileName">Выбрать файл .json с телефона</b><small>Нажми сюда, чтобы выбрать сохранённую копию из проводника</small></span><input type="file" id="restoreFileInput" name="file" accept="application/json,.json,.txt" hidden></label>` +
-    `<div class="note section" id="restoreStatus">Ждёт вставки текста или выбора файла…</div>`,
+    `<div class="note section" id="restoreStatus">Ждёт вставки текста или выбора файла… (При раздельном восстановлении только «Ремонта» или только «Финансов» проверь, чтобы авансы в заказах совпадали с операциями по счёту.)</div>`,
     () => {
       if (!restoreModal.pending) {
         const rawText = dialog.querySelector('#restoreJsonText')?.value?.trim();
@@ -2764,7 +2785,6 @@ function restoreModal() {
       storageError = '';
       persist(next);
       render();
-setTimeout(() => { checkStartupPaymentAlerts(); syncNativeNotifications(false); }, 600);
     }
   );
   restoreModal.pending = null;
@@ -2865,7 +2885,6 @@ function thumbSheetModal() {
     dialog.close();
     view = b.dataset.thumbNav;
     render();
-setTimeout(() => { checkStartupPaymentAlerts(); syncNativeNotifications(false); }, 600);
     window.scrollTo(0, 0);
   });
   dialog.querySelectorAll('[data-thumb-quick]').forEach(b => b.onclick = () => {
@@ -2958,7 +2977,7 @@ async function sendImmediateNotification(title, body, idNum = 9001) {
 async function triggerTestNotification() {
   const dueList = duePaymentNotifications(state);
   const sample = dueList[0] || {
-    title: '🔔 Проверка уведомлений Финансист 3.6',
+    title: '🔔 Проверка уведомлений Финансист 3.7',
     body: 'Уведомления работают! Приложение напомнит за 1 день до платежа, в день оплаты и при просрочке.'
   };
   const ok = await sendImmediateNotification(sample.title, sample.body, Math.floor(Date.now() % 100000));
@@ -4439,7 +4458,7 @@ function buildRepairActDocumentHtml(dev, docType = 'intake') {
       `<div class="pdf-sig-col">` +
         `<b>Заказчик (Клиент): ${esc(client?.name || '')}</b>` +
         `<div class="pdf-sig-line pdf-sig-client-box">` +
-          (sigDataUrl ? `<img class="pdf-sig-img" src="${sigDataUrl}" alt="Подпись заказчика">` : `<span class="pdf-sig-placeholder">Подпись заказчика</span>`) +
+          (isValidPngDataUrl(sigDataUrl) ? `<img class="pdf-sig-img" src="${sigDataUrl}" alt="Подпись заказчика">` : `<span class="pdf-sig-placeholder">Подпись заказчика</span>`) +
         `</div>` +
         `<small>${isHandover ? 'Устройство проверил, с условиями гарантии согласен, претензий не имею' : 'С условиями приёма и оферты ознакомлен и согласен'}</small>` +
       `</div>` +
@@ -4620,15 +4639,23 @@ function render() {
     : '';
 
   app.innerHTML = `<div class="shell">` +
-    `<aside class="sidebar"><div class="brand"><span class="brandmark">₽</span>Финансист</div><nav class="nav">${nav}</nav><div class="sidebar-note"><span class="statusdot"></span>Локальная база + IndexedDB<br><span class="version">Финансист 3.6 Release · Android 2026</span></div></aside>` +
+    `<aside class="sidebar"><div class="brand"><span class="brandmark">₽</span>Финансист</div><nav class="nav">${nav}</nav><div class="sidebar-note"><span class="statusdot"></span>Локальная база + IndexedDB<br><span class="version">Финансист 3.7.1 · Stability</span></div></aside>` +
     `<main class="main">` +
-      `<div class="mobile-brand"><span class="actions"><span class="brandmark">₽</span>Финансист</span><span class="pill ${activeShifts.length ? 'essential' : ''}">${activeShifts.length ? '🟢 В смене' : '3.6'}</span></div>` +
+      `<div class="mobile-brand">` +
+        `<button type="button" class="brand-head-btn" data-action="navigate" data-id="home">` +
+          `<span class="brandmark">₽</span>` +
+          `<span class="brand-head-text"><b>Финансист</b><small>${activeShifts.length ? '🟢 В смене · 3.7.1' : 'Dark Glass · 3.7.1'}</small></span>` +
+        `</button>` +
+        `<div class="actions">` +
+          `<button type="button" class="glass-circle-btn" data-action="thumbSheet" aria-label="Быстрые действия">⚡</button>` +
+          `<button type="button" class="glass-circle-btn" data-action="navigate" data-id="settings" aria-label="Настройки">⚙${dueAlertsCount ? '<span class="circle-dot"></span>' : ''}</button>` +
+        `</div>` +
+      `</div>` +
       `<div class="topline"><div><h1>${viewTitles[view] || 'Обзор'}</h1></div>${topRightHtml}</div>` +
       `${storageError ? `<div class="note negative">${esc(storageError)}</div>` : ''}` +
       `${content}` +
       `<div class="footerhint">${new Date().toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' })} · RUB · автономный режим</div>` +
     `</main>` +
-    `<div class="thumb-dock" role="region" aria-label="Быстрые операции под палец"><button type="button" class="thumb-fab-single primary" data-action="thumbSheet" aria-label="Быстрые действия"><span class="thumb-fab-icon">⚡</span><span>Быстро</span></button></div>` +
     `<nav class="bottomnav">${nav}</nav>` +
   `</div>`;
 
@@ -4641,7 +4668,6 @@ function bindEvents() {
     if (b.dataset.view === 'courier') workSubView = 'hub';
     view = b.dataset.view;
     render();
-setTimeout(() => { checkStartupPaymentAlerts(); syncNativeNotifications(false); }, 600);
     window.scrollTo(0, 0);
   });
   app.querySelectorAll('[data-action]').forEach(b => b.onclick = () => {
@@ -4673,7 +4699,6 @@ setTimeout(() => { checkStartupPaymentAlerts(); syncNativeNotifications(false); 
       txPage = 1;
       const pos = e.target.selectionStart;
       render();
-setTimeout(() => { checkStartupPaymentAlerts(); syncNativeNotifications(false); }, 600);
       const nextInput = app.querySelector('#liveTxSearch');
       if (nextInput) { nextInput.focus(); nextInput.setSelectionRange(pos, pos); }
     };
@@ -4682,7 +4707,6 @@ setTimeout(() => { checkStartupPaymentAlerts(); syncNativeNotifications(false); 
     filters.typeGroup = b.dataset.txGroup;
     txPage = 1;
     render();
-setTimeout(() => { checkStartupPaymentAlerts(); syncNativeNotifications(false); }, 600);
   });
 
   app.querySelectorAll('[data-start-tax-preset]').forEach(b => b.onclick = () => {
@@ -4959,6 +4983,9 @@ function action(name, id) {
     case 'toggleLunch': return toggleLunchTimer(id);
     case 'fuelSettings': return fuelSettingsModal();
     case 'shiftOdoModal': return shiftOdoModal(id);
+    case 'setHomeBalanceMode': homeBalanceMode = id === 'total' ? 'total' : 'free'; render(); return;
+    case 'quickTxType': return transactionModal(null, { type: id || 'expense' });
+    case 'testDrumVibrate': triggerDrumHaptic(true); toast('Виброимпульс отправлен 📳'); return;
     case 'checkGithubUpdate': return checkGithubUpdate();
     case 'setDrumSens': {
       const lvl = Math.max(1, Math.min(5, Number(id) || 3));
@@ -5034,7 +5061,6 @@ function action(name, id) {
       if (!from || !to || from > to || to > today()) throw Error('Выбери корректный период до сегодняшнего дня');
       period = { from, to };
       render();
-setTimeout(() => { checkStartupPaymentAlerts(); syncNativeNotifications(false); }, 600);
       return;
     }
     case 'copyTextReport': return copyReadableReport();
@@ -5048,7 +5074,6 @@ setTimeout(() => { checkStartupPaymentAlerts(); syncNativeNotifications(false); 
         calAnchor = new Date(Date.UTC(y, m - 1 + Number(id), 1, 12)).toISOString().slice(0, 10);
       }
       render();
-setTimeout(() => { checkStartupPaymentAlerts(); syncNativeNotifications(false); }, 600);
       return;
     }
     case 'moneyDay': return dayModal(id);

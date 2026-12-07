@@ -1,15 +1,16 @@
 {
   "name": "financier-personal-apk",
-  "version": "3.6.0",
+  "version": "3.7.1",
   "private": true,
   "type": "module",
-  "description": "Финансист 3.6 Release — Личный финансовый центр, курьерка и ремонт техники (PWA + Android APK)",
+  "description": "Финансист 3.7.1 Stability (Dark Glass) — Личные финансы, курьерка и ремонт техники (PWA + Android APK)",
   "scripts": {
     "prepare:www": "node prepare-www.mjs",
     "cap:init": "npx cap add android",
     "cap:sync": "node prepare-www.mjs && npx cap sync android",
     "apk:debug": "node prepare-www.mjs && npx cap sync android && cd android && ./gradlew assembleDebug",
-    "apk:release": "node prepare-www.mjs && npx cap sync android && cd android && ./gradlew assembleRelease"
+    "apk:release": "node prepare-www.mjs && npx cap sync android && cd android && ./gradlew assembleRelease",
+    "test": "node --test core.test.mjs"
   },
   "dependencies": {
     "@capacitor/android": "^6.0.0",
